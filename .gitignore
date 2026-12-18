@@ -1,0 +1,10 @@
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+# Le modèle Vosk est téléchargé par GitHub Actions, il n'est pas commité
+app/src/main/assets/model-fr/
+# Ne jamais commiter de clé
+*.env

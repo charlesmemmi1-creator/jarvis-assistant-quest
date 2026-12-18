@@ -1,0 +1,130 @@
+name: Compiler l'APK Jarvis
+
+on:
+  # Bouton « Run workflow » dans l'onglet Actions
+  workflow_dispatch:
+  # Et à chaque modification du code sur la branche main
+  push:
+    branches: [main]
+
+permissions:
+  contents: write # nécessaire pour publier l'APK dans « Releases »
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      VOSK_MODEL: vosk-model-small-fr-0.22
+
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      # Permet d'envoyer le projet sous forme d'un seul fichier .zip depuis un téléphone.
+      - name: Décompresser le projet s'il a été envoyé en .zip
+        run: |
+          if [ ! -f settings.gradle.kts ]; then
+            zip_file="$(ls -1 *.zip 2>/dev/null | head -n 1 || true)"
+            if [ -n "$zip_file" ]; then
+              echo "Projet trouvé dans $zip_file"
+              rm -rf /tmp/projet && mkdir -p /tmp/projet
+              unzip -q -o "$zip_file" -d /tmp/projet
+              src="$(dirname "$(find /tmp/projet -name settings.gradle.kts -print -quit)")"
+              cp -a "$src"/. .
+            fi
+          fi
+          if [ ! -f settings.gradle.kts ]; then
+            echo "::error::Projet introuvable : ni fichiers du projet, ni .zip à la racine du dépôt."
+            exit 1
+          fi
+
+      - name: Installer Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Installer Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Mettre en cache le modèle Vosk
+        uses: actions/cache@v4
+        with:
+          path: ~/vosk-cache
+          key: ${{ env.VOSK_MODEL }}
+
+      - name: Télécharger le modèle Vosk français
+        run: |
+          mkdir -p ~/vosk-cache
+          if [ ! -s ~/vosk-cache/$VOSK_MODEL.zip ]; then
+            curl -L --fail --retry 4 --retry-delay 5 \
+              -o ~/vosk-cache/$VOSK_MODEL.zip \
+              "https://alphacephei.com/vosk/models/$VOSK_MODEL.zip"
+          fi
+          rm -rf /tmp/vosk && mkdir -p /tmp/vosk
+          unzip -q ~/vosk-cache/$VOSK_MODEL.zip -d /tmp/vosk
+          rm -rf app/src/main/assets/model-fr
+          mkdir -p app/src/main/assets
+          mv "/tmp/vosk/$VOSK_MODEL" app/src/main/assets/model-fr
+          echo "Contenu du modèle :"
+          find app/src/main/assets/model-fr -maxdepth 2 | sort
+          if LC_ALL=C grep -a -q "jarvis" app/src/main/assets/model-fr/graph/Gr.fst; then
+            echo "OK : le mot « jarvis » est dans le vocabulaire du modèle."
+          else
+            echo "::warning::« jarvis » introuvable dans le vocabulaire du modèle."
+          fi
+
+      # Sécurité : sur un dépôt PUBLIC, l'APK publié serait téléchargeable par tout le
+      # monde. La clé n'y est donc jamais intégrée (il faudra la saisir sur le casque).
+      - name: Préparer la clé API
+        env:
+          SECRET_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ -z "$SECRET_KEY" ]; then
+            echo "::warning::Secret ANTHROPIC_API_KEY absent : la clé devra être saisie sur le casque."
+          elif [ "$REPO_PRIVATE" != "true" ]; then
+            echo "::warning::Dépôt public : la clé n'est PAS intégrée à l'APK. Rendez le dépôt privé ou saisissez la clé sur le casque."
+          else
+            echo "EMBED_KEY=true" >> "$GITHUB_ENV"
+            echo "Clé API trouvée : elle sera intégrée à l'APK."
+          fi
+
+      - name: Compiler l'APK
+        env:
+          ANTHROPIC_API_KEY: ${{ env.EMBED_KEY == 'true' && secrets.ANTHROPIC_API_KEY || '' }}
+        run: gradle --no-daemon --stacktrace assembleDebug
+
+      - name: Renommer l'APK
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Jarvis.apk
+          ls -lh Jarvis.apk
+
+      # Artifact téléchargeable depuis l'onglet Actions (fourni dans un .zip par GitHub).
+      - name: Publier l'artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-APK-${{ github.run_number }}
+          path: Jarvis.apk
+          retention-days: 7
+          compression-level: 0
+
+      # Même APK, téléchargeable directement (sans .zip) depuis le navigateur du casque :
+      # https://github.com/<vous>/<dépôt>/releases/latest/download/Jarvis.apk
+      - name: Publier l'APK dans Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete jarvis-latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create jarvis-latest Jarvis.apk \
+            --title "Jarvis (build ${{ github.run_number }})" \
+            --notes "APK compilé automatiquement. Version 1.0.${{ github.run_number }}." \
+            --target "${{ github.sha }}" \
+            --latest
